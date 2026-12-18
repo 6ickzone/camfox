@@ -1,0 +1,8 @@
+{
+  "name": "Camfox",
+  "description": "Camfox — Live stream aggregator and creator insights hub with instant category discovery, HD previews, and serverless-ready architecture.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
