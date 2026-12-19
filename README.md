@@ -4,7 +4,7 @@ A dark-mode live stream aggregator built with React, Vite, Tailwind CSS, and Exp
 
 ## Features
 
-- **Live Stream Directory (`/`)**: Responsive 5/4/2 grid with 16:9 lazy-loaded cards, `LIVE` and `HD` indicators, viewer counts, category tabs (`All`, `Girls`, `Couples`, `Guys`, `Trans`), clickable tags, 300ms debounced search, pagination, and a `localStorage`-persisted 18+ age verification modal.
+- **Live Stream Directory (soon) (`/`)**: Responsive 5/4/2 grid with 16:9 lazy-loaded cards, `LIVE` and `HD` indicators, viewer counts, category tabs (`All`, `Girls`, `Couples`, `Guys`, `Trans`), clickable tags, 300ms debounced search, pagination, and a `localStorage`-persisted 18+ age verification modal.
 - **Worker Video Feed (`/video`)**: Dedicated video grid and inline theater player powered by `https://luma.6ickzone.workers.dev/video`.
 - **SEO Editorial Blog (`/blog`, `/blog/:slug`)**: Dark-mode article listing and reading layout with category filters, dynamic page titles/descriptions, share buttons, and related guides.
 - **Roleplay Chat (`/chat`)**: Collapsible left sidebar with `localStorage`-persisted conversation history, persona switcher, image attachment uploads, interaction style selector (`Normal`, `Shorter`, `Detail`, `Creative`), and a server-side proxy (`/api/chat`) for `notrack-uncensored`.
