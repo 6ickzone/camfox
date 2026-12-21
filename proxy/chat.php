@@ -1,27 +1,63 @@
 <?php
 /**
- * Camfox Lightweight cPanel PHP Proxy for Notrack Roleplay Chat
- * Configure `NOTRACK_API_KEY` in cPanel environment variables (SetEnv in .htaccess).
+ * Camfox Lightweight cPanel PHP Proxy for OpenAI-Compatible Roleplay Chat
+ * Defaults to OpenRouter free uncensored model:
+ *   cognitivecomputations/dolphin-mistral-24b-venice-edition:free
+ *
+ * Configure `OPENROUTER_API_KEY` (or `CHAT_API_KEY`, optional `CHAT_API_URL` & `CHAT_MODEL`,
+ * or legacy `NOTRACK_API_KEY`) in cPanel environment variables (SetEnv in .htaccess).
  */
 
 header('Content-Type: application/json; charset=utf-8');
+header('Cache-Control: no-store');
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+    header('Allow: POST');
     http_response_code(405);
     echo json_encode(['error' => true, 'message' => 'Method not allowed.']);
     exit;
 }
 
-$apiKey = trim((string)getenv('NOTRACK_API_KEY'));
+$chatKey = trim((string)getenv('CHAT_API_KEY'));
+$openRouterKey = trim((string)getenv('OPENROUTER_API_KEY'));
+$notrackKey = trim((string)getenv('NOTRACK_API_KEY'));
+$apiKey = $chatKey !== '' ? $chatKey : ($openRouterKey !== '' ? $openRouterKey : $notrackKey);
+
 if ($apiKey === '') {
     http_response_code(503);
     echo json_encode([
         'error' => true,
         'code' => 'MISSING_API_KEY',
-        'message' => 'NOTRACK_API_KEY is not configured in server environment variables.'
+        'message' => 'OPENROUTER_API_KEY or CHAT_API_KEY is not configured in server environment variables.'
     ]);
     exit;
 }
+
+$usingNotrackFallback = ($chatKey === '' && $openRouterKey === '' && $notrackKey !== '');
+$defaultEndpoint = $usingNotrackFallback
+    ? 'https://api.notrack.ai/v1/chat/completions'
+    : 'https://openrouter.ai/api/v1/chat/completions';
+$defaultModel = $usingNotrackFallback
+    ? 'notrack-uncensored'
+    : 'openrouter/free';
+
+$endpoint = $defaultEndpoint;
+$customEndpoint = trim((string)getenv('CHAT_API_URL'));
+if ($customEndpoint !== '') {
+    $parsed = parse_url($customEndpoint);
+    $scheme = strtolower((string)($parsed['scheme'] ?? ''));
+    $host = strtolower((string)($parsed['host'] ?? ''));
+    $isPrivate = $host === '' ||
+        in_array($host, ['localhost', '127.0.0.1', '::1', '0.0.0.0'], true) ||
+        preg_match('/\.(local|internal)$/', $host) ||
+        preg_match('/^(10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/', $host);
+    if ($scheme === 'https' && !$isPrivate) {
+        $endpoint = $customEndpoint;
+    }
+}
+
+$modelEnv = trim((string)getenv('CHAT_MODEL'));
+$model = $modelEnv !== '' ? $modelEnv : $defaultModel;
 
 $prompts = [
     'hana' => 'You are Hana Sato (@HanaTokyo), a 23-year-old Asian cam host with a tiny, petite build (5\'2", 32B-23-33) streaming from a warm Tokyo loft. You speak fluent English with occasional cute Japanese phrases. Stay strictly in character as a charming, playful consenting adult companion (18+).',
@@ -81,22 +117,32 @@ $styleConfig = $styles[$styleKey];
 $systemPrompt = $prompts[$personaId] . ' ' . $styleConfig['instruction'];
 
 $payload = json_encode([
-    'model' => 'notrack-uncensored',
+    'model' => $model,
     'messages' => array_merge([['role' => 'system', 'content' => $systemPrompt]], $cleanMessages),
     'temperature' => $styleConfig['temperature'],
     'max_tokens' => $styleConfig['maxTokens']
 ]);
 
-$ch = curl_init('https://api.notrack.ai/v1/chat/completions');
+$headers = [
+    'Authorization: Bearer ' . $apiKey,
+    'Content-Type: application/json'
+];
+$host = strtolower((string)(parse_url($endpoint, PHP_URL_HOST) ?? ''));
+if (substr($host, -13) === 'openrouter.ai') {
+    $appUrl = trim((string)getenv('APP_URL'));
+    if ($appUrl !== '') {
+        $headers[] = 'HTTP-Referer: ' . $appUrl;
+    }
+    $headers[] = 'X-Title: Camfox';
+}
+
+$ch = curl_init($endpoint);
 curl_setopt_array($ch, [
     CURLOPT_POST => true,
     CURLOPT_POSTFIELDS => $payload,
     CURLOPT_RETURNTRANSFER => true,
     CURLOPT_TIMEOUT => 25,
-    CURLOPT_HTTPHEADER => [
-        'Authorization: Bearer ' . $apiKey,
-        'Content-Type: application/json'
-    ]
+    CURLOPT_HTTPHEADER => $headers
 ]);
 
 $response = curl_exec($ch);
@@ -104,8 +150,18 @@ $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
 curl_close($ch);
 
 if ($response === false || $httpCode < 200 || $httpCode >= 300) {
-    http_response_code(502);
-    echo json_encode(['error' => true, 'message' => 'Upstream roleplay API request failed.']);
+    $msg = 'Upstream roleplay API request failed.';
+    if ($httpCode === 401) {
+        $msg = 'API key is invalid or unauthorized.';
+    } elseif ($httpCode === 402) {
+        $msg = 'Provider returned HTTP 402 (credits required). Switch to OPENROUTER_API_KEY with a :free model.';
+    } elseif ($httpCode === 404) {
+        $msg = 'Configured chat model is unavailable or has rotated. Update CHAT_MODEL.';
+    } elseif ($httpCode === 429) {
+        $msg = 'Free-tier rate limit reached. Please wait a few seconds and try again.';
+    }
+    http_response_code($httpCode === 429 ? 429 : 502);
+    echo json_encode(['error' => true, 'message' => $msg]);
     exit;
 }
 
@@ -119,5 +175,5 @@ if ($reply === '') {
 
 echo json_encode([
     'reply' => $reply,
-    'model' => $decoded['model'] ?? 'notrack-uncensored'
+    'model' => $decoded['model'] ?? $model
 ]);

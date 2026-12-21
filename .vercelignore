@@ -1,0 +1,11 @@
+# Local development & non-Vercel runtimes
+node_modules
+dist
+server.ts
+proxy
+worker-proxy/*.php
+.github
+.env*
+!.env.example
+*.log
+.DS_Store

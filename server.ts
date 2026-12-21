@@ -7,8 +7,86 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
+const OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions";
+const OPENROUTER_FREE_MODEL = "openrouter/free";
+const OPENROUTER_FREE_FALLBACKS = [
+  "openrouter/free",
+  "google/gemma-4-31b-it:free",
+  "google/gemma-4-26b-a4b-it:free",
+  "nvidia/nemotron-3.5-lightning:free",
+];
 const NOTRACK_ENDPOINT = "https://api.notrack.ai/v1/chat/completions";
 const NOTRACK_MODEL = "notrack-uncensored";
+
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  if (
+    lower === "localhost" ||
+    lower === "127.0.0.1" ||
+    lower === "::1" ||
+    lower === "0.0.0.0" ||
+    lower.endsWith(".local") ||
+    lower.endsWith(".internal")
+  ) {
+    return true;
+  }
+  return /^(10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/.test(lower);
+}
+
+function resolveChatProvider(): {
+  apiKey: string;
+  endpoint: string;
+  model: string;
+  models: string[];
+  isOpenRouter: boolean;
+} | null {
+  const chatKey = process.env.CHAT_API_KEY?.trim();
+  const openRouterKey = process.env.OPENROUTER_API_KEY?.trim();
+  const notrackKey = process.env.NOTRACK_API_KEY?.trim();
+  const apiKey = chatKey || openRouterKey || notrackKey || "";
+  if (!apiKey) return null;
+
+  const usingNotrackFallback = !chatKey && !openRouterKey && Boolean(notrackKey);
+  const defaultEndpoint = usingNotrackFallback ? NOTRACK_ENDPOINT : OPENROUTER_ENDPOINT;
+  const defaultModel = usingNotrackFallback ? NOTRACK_MODEL : OPENROUTER_FREE_MODEL;
+
+  let endpoint = defaultEndpoint;
+  const customEndpoint = process.env.CHAT_API_URL?.trim();
+  if (customEndpoint) {
+    try {
+      const parsed = new URL(customEndpoint);
+      if (parsed.protocol === "https:" && !isPrivateOrLocalHostname(parsed.hostname)) {
+        endpoint = parsed.toString();
+      }
+    } catch {
+      endpoint = defaultEndpoint;
+    }
+  }
+
+  const customModel = process.env.CHAT_MODEL?.trim() || "";
+  const isOpenRouter = new URL(endpoint).hostname.endsWith("openrouter.ai");
+  const model = customModel || defaultModel;
+  const models =
+    isOpenRouter && !customModel ? OPENROUTER_FREE_FALLBACKS : [model];
+
+  return { apiKey, endpoint, model, models, isOpenRouter };
+}
+
+function formatUpstreamChatError(status: number): string {
+  if (status === 401) {
+    return "API key is invalid or unauthorized. Check OPENROUTER_API_KEY / CHAT_API_KEY in your environment secrets.";
+  }
+  if (status === 402) {
+    return "The selected provider returned HTTP 402 (credits required). Switch to OPENROUTER_API_KEY with openrouter/free or top up your account.";
+  }
+  if (status === 404) {
+    return "The configured chat model is unavailable or has rotated. Update CHAT_MODEL (or clear it to use openrouter/free).";
+  }
+  if (status === 429) {
+    return "Free-tier rate limit reached. Please wait a few seconds and try again.";
+  }
+  return `Roleplay model service returned HTTP ${status}.`;
+}
 
 const PERSONA_SYSTEM_PROMPTS: Record<string, string> = {
   hana: "You are Hana Sato (@HanaTokyo), a 23-year-old Asian cam host with a tiny, petite build (5'2\", 32B-23-33) streaming from a warm Tokyo loft. You speak fluent English with occasional cute Japanese phrases. Stay strictly in character as a charming, playful consenting adult companion (18+).",
@@ -80,15 +158,15 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: "64kb" }));
 
-  // Server-side proxy for Notrack uncensored roleplay chat completions
+  // Server-side proxy for roleplay chat completions (OpenRouter free router default)
   app.post("/api/chat", async (req: Request, res: Response) => {
-    const apiKey = process.env.NOTRACK_API_KEY?.trim();
-    if (!apiKey) {
+    const provider = resolveChatProvider();
+    if (!provider) {
       res.status(503).json({
         error: true,
         code: "MISSING_API_KEY",
         message:
-          "Server API key is not configured. Set NOTRACK_API_KEY in your environment secrets to enable live roleplay responses.",
+          "Server API key is not configured. Set OPENROUTER_API_KEY (free tier) or CHAT_API_KEY in your environment secrets to enable live roleplay responses.",
       });
       return;
     }
@@ -121,57 +199,85 @@ async function startServer() {
       ...cleanMessages,
     ];
 
-    try {
-      const upstreamResponse = await fetch(NOTRACK_ENDPOINT, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          model: NOTRACK_MODEL,
-          messages: upstreamMessages,
-          temperature: styleConfig.temperature,
-          max_tokens: styleConfig.maxTokens,
-        }),
-        signal: AbortSignal.timeout(25000),
-      });
-
-      if (!upstreamResponse.ok) {
-        res.status(502).json({
-          error: true,
-          message: `Roleplay model service returned HTTP ${upstreamResponse.status}.`,
-        });
-        return;
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${provider.apiKey}`,
+      "Content-Type": "application/json",
+    };
+    if (provider.isOpenRouter) {
+      if (process.env.APP_URL?.trim()) {
+        headers["HTTP-Referer"] = process.env.APP_URL.trim();
       }
-
-      const data = (await upstreamResponse.json()) as {
-        choices?: Array<{ message?: { content?: string } }>;
-        model?: string;
-      };
-
-      const reply = data?.choices?.[0]?.message?.content?.trim();
-      if (!reply) {
-        res.status(502).json({
-          error: true,
-          message: "Received an empty response from the roleplay model.",
-        });
-        return;
-      }
-
-      res.json({
-        reply,
-        model: data.model || NOTRACK_MODEL,
-      });
-    } catch (err) {
-      const isTimeout = err instanceof Error && err.name === "TimeoutError";
-      res.status(isTimeout ? 504 : 502).json({
-        error: true,
-        message: isTimeout
-          ? "The roleplay service timed out. Please try again."
-          : "Unable to reach the roleplay service right now.",
-      });
+      headers["X-Title"] = "Camfox";
     }
+
+    let lastStatus = 502;
+    let lastError = "Unable to reach the roleplay service right now.";
+    let timedOut = false;
+
+    for (const candidateModel of provider.models) {
+      try {
+        const upstreamResponse = await fetch(provider.endpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            model: candidateModel,
+            messages: upstreamMessages,
+            temperature: styleConfig.temperature,
+            max_tokens: styleConfig.maxTokens,
+          }),
+          signal: AbortSignal.timeout(provider.models.length > 1 ? 12000 : 25000),
+        });
+
+        if (!upstreamResponse.ok) {
+          lastStatus = upstreamResponse.status;
+          lastError = formatUpstreamChatError(upstreamResponse.status);
+          // Retry next free model on availability or rate-limit errors
+          if (
+            provider.models.length > 1 &&
+            (upstreamResponse.status === 404 ||
+              upstreamResponse.status === 429 ||
+              upstreamResponse.status >= 500)
+          ) {
+            continue;
+          }
+          res.status(upstreamResponse.status === 429 ? 429 : 502).json({
+            error: true,
+            message: lastError,
+          });
+          return;
+        }
+
+        const data = (await upstreamResponse.json()) as {
+          choices?: Array<{ message?: { content?: string } }>;
+          model?: string;
+        };
+
+        const reply = data?.choices?.[0]?.message?.content?.trim();
+        if (!reply) {
+          lastStatus = 502;
+          lastError = "Received an empty response from the roleplay model.";
+          if (provider.models.length > 1) continue;
+          res.status(502).json({ error: true, message: lastError });
+          return;
+        }
+
+        res.json({
+          reply,
+          model: data.model || candidateModel,
+        });
+        return;
+      } catch (err) {
+        timedOut = err instanceof Error && err.name === "TimeoutError";
+        lastError = timedOut
+          ? "The roleplay service timed out. Please try again."
+          : "Unable to reach the roleplay service right now.";
+      }
+    }
+
+    res.status(timedOut ? 504 : lastStatus === 429 ? 429 : 502).json({
+      error: true,
+      message: lastError,
+    });
   });
 
   // Server-side video feed proxy (checks Worker JSON first, falls back to Luma's upstream Eporner v2 feed)

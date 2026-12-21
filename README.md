@@ -1,46 +1,112 @@
 # Camfox
 
-A dark-mode live stream aggregator built with React, Vite, Tailwind CSS, and Express/Serverless proxies, featuring an SEO editorial blog (`/blog`) and an interactive roleplay chat workspace (`/chat`).
+A dark-mode HD video catalog, interactive roleplay chat workspace, and editorial SEO blog built with React, Vite, Tailwind CSS, and serverless API endpoints—ready to deploy on **Vercel** with an automated GitHub Actions workflow.
 
 ## Features
 
-- **Live Stream Directory (soon) (`/`)**: Responsive 5/4/2 grid with 16:9 lazy-loaded cards, `LIVE` and `HD` indicators, viewer counts, category tabs (`All`, `Girls`, `Couples`, `Guys`, `Trans`), clickable tags, 300ms debounced search, pagination, and a `localStorage`-persisted 18+ age verification modal.
-- **Worker Video Feed (`/video`)**: Dedicated video grid and inline theater player powered by `https://luma.6ickzone.workers.dev/video`.
-- **SEO Editorial Blog (`/blog`, `/blog/:slug`)**: Dark-mode article listing and reading layout with category filters, dynamic page titles/descriptions, share buttons, and related guides.
-- **Roleplay Chat (`/chat`)**: Collapsible left sidebar with `localStorage`-persisted conversation history, persona switcher, image attachment uploads, interaction style selector (`Normal`, `Shorter`, `Detail`, `Creative`), and a server-side proxy (`/api/chat`) for `notrack-uncensored`.
-- **Zero-VPS Proxies (`proxy/` & `worker-proxy/`)**: Includes ready-to-deploy CORS relay scripts for cPanel (`proxy/streams.php`, `proxy/chat.php`, `worker-proxy/streams.php`, `worker-proxy/video.php`), Cloudflare Pages / Vercel (`proxy/api/streams.js`, `proxy/api/chat.js`, `worker-proxy/api/streams.js`, `worker-proxy/api/video.js`), and a dedicated Cloudflare Worker connector (`worker-proxy/`) targeting `https://luma.6ickzone.workers.dev/` and `/video`.
+- **HD Video Catalog (`/`, `/video`)**: Responsive video grid with lazy-loaded 16:9 thumbnails, sorting (`Latest`, `Most Popular`, `Top Rated`, `Weekly`, `Monthly`), clickable tag filters, 300ms debounced search, pagination, and an inline theater player served via `/api/video`.
+- **Live Streams (`/live`)**: Branded coming-soon landing page ready to connect to your Stripchat affiliate feed when approved.
+- **Roleplay Chat (`/chat`)**: Collapsible left sidebar with `localStorage`-persisted chat history, 4 adult personas (`Asian`, `Latina`, `Russian`, `Arabian` with profile info), image attachment uploads, interaction style selector (`Normal`, `Shorter`, `Detail`, `Creative`), and server-side `/api/chat` proxy defaulting to OpenRouter's free router (`openrouter/free` with automatic fallback across active `:free` models), plus optional `CHAT_MODEL` override (e.g. `cognitivecomputations/dolphin-mistral-24b-venice-edition` for paid uncensored).
+- **SEO Editorial Blog (`/blog`, `/blog/:slug`)**: Dark-mode article index and reader layout with category filters, dynamic titles/descriptions, share buttons, and related guides.
+- **Age Gate**: `localStorage`-persisted 18+ confirmation modal.
+- **Vercel Serverless Backend (`/api/*`)**: Built-in root-level functions for `/api/video`, `/api/chat`, and `/api/streams`—no VPS required.
 
-## Quick Start
+## Local Development
 
 1. Install dependencies:
    ```bash
    npm install
    ```
-2. Configure environment variables (copy `.env.example` to `.env` locally or set secrets in your hosting dashboard):
+2. Copy `.env.example` to `.env` and fill in your server-side secrets:
    ```env
-   NOTRACK_API_KEY="your_notrack_api_key"
+   OPENROUTER_API_KEY=your_openrouter_api_key
+   # Optional overrides (any OpenAI-compatible uncensored provider):
+   CHAT_API_KEY=
+   CHAT_API_URL=
+   CHAT_MODEL=
+   NOTRACK_API_KEY=
+   WORKER_VIDEO_URL=
    ```
-3. Run the development server:
+   > Keep private API keys and backend endpoints server-side only (never prefix with `VITE_`).
+3. Run the development server (Express + Vite on port `3000`):
    ```bash
    npm run dev
    ```
-4. Build for production:
+4. Typecheck and build for production:
    ```bash
+   npm run lint
    npm run build
    ```
 
+## Deploy to Vercel
+
+This repository includes `vercel.json`, `.vercelignore`, root serverless functions in `/api/`, and a GitHub Actions workflow in `.github/workflows/deploy-vercel.yml`.
+
+### Option 1: Vercel Git Integration (Fastest)
+
+1. Push this repository to GitHub.
+2. Open [Vercel](https://vercel.com/new) and import your repository.
+3. Vercel automatically detects `vercel.json` (`Vite` preset, build command `npm run build`, output directory `dist`).
+4. Add Environment Variables in **Project Settings → Environment Variables**:
+   - `OPENROUTER_API_KEY` *(recommended free tier for `/chat` live replies)*
+   - `CHAT_MODEL` *(optional override if a `:free` model ID rotates)*
+   - `CHAT_API_URL` / `CHAT_API_KEY` *(optional overrides for any OpenAI-compatible uncensored provider)*
+   - `WORKER_VIDEO_URL` *(optional HTTPS JSON override for `/api/video`)*
+5. Click **Deploy**.
+
+### Option 2: Automated GitHub Actions Workflow
+
+The included workflow `.github/workflows/deploy-vercel.yml` automatically:
+- Runs `npm run lint` and `npm run build` on every push and pull request targeting `main`.
+- Deploys **Preview** builds for pull requests (from the same repo).
+- Deploys **Production** builds on every push to `main` (and manual `workflow_dispatch`).
+
+Setup steps:
+1. Link your local folder to Vercel to get your project IDs:
+   ```bash
+   npx vercel link
+   ```
+   Open the generated `.vercel/project.json` to copy `orgId` and `projectId`.
+2. Create an access token in **Vercel → Account Settings → Tokens**.
+3. Add these secrets in **GitHub → Repository Settings → Secrets and variables → Actions**:
+   - `VERCEL_TOKEN`
+   - `VERCEL_ORG_ID`
+   - `VERCEL_PROJECT_ID`
+4. Add `OPENROUTER_API_KEY` (and optional `CHAT_MODEL`, `CHAT_API_URL`, `CHAT_API_KEY`, `WORKER_VIDEO_URL`) in **Vercel → Project Settings → Environment Variables**.
+5. Push to `main` to trigger the deployment.
+
+## Project Structure
+
+```text
+├── .github/workflows/
+│   └── deploy-vercel.yml   # Automated lint, build, preview & prod Vercel deploy
+├── api/
+│   ├── chat.js             # POST /api/chat (Notrack roleplay proxy)
+│   ├── streams.js          # GET /api/streams (Stripchat affiliate/public proxy)
+│   └── video.js            # GET /api/video (Backend video feed proxy + fallback)
+├── proxy/                  # Optional cPanel / Cloudflare Pages relay templates
+├── worker-proxy/           # Optional external worker relay templates
+├── src/
+│   ├── components/         # Navbar, Footer, FoxLogo, AgeDisclaimerModal
+│   ├── config/             # appConfig.js (centralized client config)
+│   ├── data/               # Personas, blog articles, sample stream schema
+│   ├── pages/              # VideoFeed, LiveComingSoon, RoleplayChat, Blog
+│   └── services/           # API normalizers & helpers
+├── server.ts               # Local Express + Vite dev/self-hosted server
+├── vercel.json             # Vercel build, SPA rewrites & headers
+├── .vercelignore           # Excludes non-Vercel files from deployment
+└── .env.example            # Environment variable template (no secrets)
+```
+
 ## Connecting Your Stripchat Affiliate Account
 
-Open `src/config/appConfig.js` and update the configuration once your Stripchat affiliate feed is approved:
+Open `src/config/appConfig.js` once your affiliate feed is approved:
 
-- Set `AFFILIATE_ID` to your approved Stripchat affiliate ID.
+- Set `AFFILIATE_ID` to your Stripchat affiliate ID.
 - Set `USE_MOCK_DATA` to `false`.
-- Set `PROXY_API_URL` to match your hosting setup:
-  - **Cloudflare Worker (`worker-proxy/`)**: `https://luma.6ickzone.workers.dev/` (or `/worker-proxy/streams.php` / `/worker-proxy/api/streams`)
-  - **cPanel / Shared Hosting**: `/proxy/streams.php`
-  - **Vercel / Cloudflare Pages**: `/api/streams`
+- Keep `PROXY_API_URL` as `"/api/streams"` on Vercel (or `"/proxy/streams.php"` on cPanel).
 
-## Deploying Without a VPS
+## Alternative Hosting (No VPS)
 
-- **Vercel / Cloudflare Pages**: Deploy the Vite frontend (`npm run build` -> `dist/`) and copy `proxy/api/streams.js` and `proxy/api/chat.js` (or `worker-proxy/api/streams.js`) into your platform's `/api` (Vercel) or `/functions/api` (Cloudflare Pages) directory. Add `NOTRACK_API_KEY` in project Environment Variables.
-- **cPanel / Cloud Hosting**: Upload the contents of `dist/`, `proxy/`, and `worker-proxy/` to `public_html/`, then set `NOTRACK_API_KEY` via `.htaccess` (`SetEnv NOTRACK_API_KEY your_key`) if using `/chat`.
+- **Cloudflare Pages**: Build `dist/` with `npm run build` and copy `proxy/api/streams.js`, `proxy/api/chat.js`, and `worker-proxy/api/video.js` into `functions/api/`. Configure `OPENROUTER_API_KEY` (and optional `CHAT_MODEL`) in Cloudflare environment variables.
+- **cPanel / Shared Hosting**: Upload `dist/` and `proxy/` into `public_html/`, then configure `OPENROUTER_API_KEY` via `.htaccess` (`SetEnv OPENROUTER_API_KEY your_key`).

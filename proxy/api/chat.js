@@ -1,13 +1,85 @@
 /**
- * Camfox Serverless Roleplay Chat Proxy (Notrack Uncensored)
+ * Camfox Serverless Roleplay Chat Proxy (OpenAI-Compatible)
  * Ready for Cloudflare Pages Functions (/functions/api/chat.js)
  * or Vercel Serverless Functions (/api/chat.js).
  *
- * Configure `NOTRACK_API_KEY` in your Cloudflare Pages or Vercel Environment Variables.
+ * Defaults to OpenRouter's free router (`openrouter/free`) with automatic fallback
+ * across active `:free` models so chats keep working if a specific free model rotates.
  */
 
+const OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions";
+const OPENROUTER_FREE_MODEL = "openrouter/free";
+const OPENROUTER_FREE_FALLBACKS = [
+  "openrouter/free",
+  "google/gemma-4-31b-it:free",
+  "google/gemma-4-26b-a4b-it:free",
+  "nvidia/nemotron-3.5-lightning:free",
+];
 const NOTRACK_ENDPOINT = "https://api.notrack.ai/v1/chat/completions";
 const NOTRACK_MODEL = "notrack-uncensored";
+
+function isPrivateOrLocalHostname(hostname) {
+  const lower = hostname.toLowerCase();
+  if (
+    lower === "localhost" ||
+    lower === "127.0.0.1" ||
+    lower === "::1" ||
+    lower === "0.0.0.0" ||
+    lower.endsWith(".local") ||
+    lower.endsWith(".internal")
+  ) {
+    return true;
+  }
+  return /^(10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/.test(lower);
+}
+
+function resolveChatProvider(env = {}) {
+  const chatKey = String(env.CHAT_API_KEY || "").trim();
+  const openRouterKey = String(env.OPENROUTER_API_KEY || "").trim();
+  const notrackKey = String(env.NOTRACK_API_KEY || "").trim();
+  const apiKey = chatKey || openRouterKey || notrackKey;
+  if (!apiKey) return null;
+
+  const usingNotrackFallback = !chatKey && !openRouterKey && Boolean(notrackKey);
+  const defaultEndpoint = usingNotrackFallback ? NOTRACK_ENDPOINT : OPENROUTER_ENDPOINT;
+  const defaultModel = usingNotrackFallback ? NOTRACK_MODEL : OPENROUTER_FREE_MODEL;
+
+  let endpoint = defaultEndpoint;
+  const customEndpoint = String(env.CHAT_API_URL || "").trim();
+  if (customEndpoint) {
+    try {
+      const parsed = new URL(customEndpoint);
+      if (parsed.protocol === "https:" && !isPrivateOrLocalHostname(parsed.hostname)) {
+        endpoint = parsed.toString();
+      }
+    } catch {
+      endpoint = defaultEndpoint;
+    }
+  }
+
+  const customModel = String(env.CHAT_MODEL || "").trim();
+  const isOpenRouter = new URL(endpoint).hostname.endsWith("openrouter.ai");
+  const model = customModel || defaultModel;
+  const models = isOpenRouter && !customModel ? OPENROUTER_FREE_FALLBACKS : [model];
+  const appUrl = String(env.APP_URL || "").trim();
+  return { apiKey, endpoint, model, models, isOpenRouter, appUrl };
+}
+
+function formatUpstreamChatError(status) {
+  if (status === 401) {
+    return "API key is invalid or unauthorized. Check OPENROUTER_API_KEY / CHAT_API_KEY.";
+  }
+  if (status === 402) {
+    return "Provider returned HTTP 402 (credits required). Switch to OPENROUTER_API_KEY with openrouter/free or top up your account.";
+  }
+  if (status === 404) {
+    return "Configured chat model is unavailable or has rotated. Update CHAT_MODEL (or clear it to use openrouter/free).";
+  }
+  if (status === 429) {
+    return "Free-tier rate limit reached. Please wait a few seconds and try again.";
+  }
+  return `Roleplay model service returned HTTP ${status}.`;
+}
 
 const PERSONA_SYSTEM_PROMPTS = {
   hana: "You are Hana Sato (@HanaTokyo), a 23-year-old Asian cam host with a tiny, petite build (5'2\", 32B-23-33) streaming from a warm Tokyo loft. You speak fluent English with occasional cute Japanese phrases. Stay strictly in character as a charming, playful consenting adult companion (18+).",
@@ -61,17 +133,77 @@ function sanitizeMessages(rawMessages) {
   return clean;
 }
 
+async function callUpstreamChat(provider, personaId, styleKey, messages) {
+  const styleConfig = INTERACTION_STYLE_CONFIG[styleKey];
+  const systemPrompt = `${PERSONA_SYSTEM_PROMPTS[personaId]} ${styleConfig.instruction}`;
+  const headers = {
+    Authorization: `Bearer ${provider.apiKey}`,
+    "Content-Type": "application/json",
+  };
+  if (provider.isOpenRouter) {
+    if (provider.appUrl) headers["HTTP-Referer"] = provider.appUrl;
+    headers["X-Title"] = "Camfox";
+  }
+
+  let lastStatus = 502;
+  let lastMessage = "Unable to reach roleplay API.";
+
+  for (const candidateModel of provider.models) {
+    try {
+      const upstream = await fetch(provider.endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: candidateModel,
+          messages: [{ role: "system", content: systemPrompt }, ...messages],
+          temperature: styleConfig.temperature,
+          max_tokens: styleConfig.maxTokens,
+        }),
+        signal: AbortSignal.timeout(provider.models.length > 1 ? 12000 : 25000),
+      });
+
+      if (!upstream.ok) {
+        lastStatus = upstream.status === 429 ? 429 : 502;
+        lastMessage = formatUpstreamChatError(upstream.status);
+        if (
+          provider.models.length > 1 &&
+          (upstream.status === 404 || upstream.status === 429 || upstream.status >= 500)
+        ) {
+          continue;
+        }
+        return { ok: false, status: lastStatus, message: lastMessage };
+      }
+
+      const data = await upstream.json();
+      const reply = data?.choices?.[0]?.message?.content?.trim();
+      if (!reply) {
+        lastStatus = 502;
+        lastMessage = "Empty response from model.";
+        if (provider.models.length > 1) continue;
+        return { ok: false, status: 502, message: lastMessage };
+      }
+
+      return { ok: true, reply, model: data.model || candidateModel };
+    } catch {
+      lastStatus = 502;
+      lastMessage = "Unable to reach roleplay API.";
+    }
+  }
+
+  return { ok: false, status: lastStatus, message: lastMessage };
+}
+
 /**
  * Cloudflare Pages Functions handler
  */
 export async function onRequestPost(context) {
-  const apiKey = context.env?.NOTRACK_API_KEY?.trim();
-  if (!apiKey) {
+  const provider = resolveChatProvider(context.env);
+  if (!provider) {
     return new Response(
       JSON.stringify({
         error: true,
         code: "MISSING_API_KEY",
-        message: "NOTRACK_API_KEY is not configured in Cloudflare environment variables.",
+        message: "OPENROUTER_API_KEY or CHAT_API_KEY is not configured in Cloudflare environment variables.",
       }),
       { status: 503, headers: { "Content-Type": "application/json" } }
     );
@@ -88,15 +220,15 @@ export async function onRequestPost(context) {
   }
 
   const personaId =
-    typeof body?.personaId === "string" && PERSONA_SYSTEM_PROMPTS[body.personaId]
+    typeof body?.personaId === "string" &&
+    Object.prototype.hasOwnProperty.call(PERSONA_SYSTEM_PROMPTS, body.personaId)
       ? body.personaId
       : "hana";
   const styleKey =
     typeof body?.interactionStyle === "string" &&
-    INTERACTION_STYLE_CONFIG[body.interactionStyle]
+    Object.prototype.hasOwnProperty.call(INTERACTION_STYLE_CONFIG, body.interactionStyle)
       ? body.interactionStyle
       : "normal";
-  const styleConfig = INTERACTION_STYLE_CONFIG[styleKey];
 
   const messages = sanitizeMessages(body?.messages);
   if (!messages) {
@@ -107,46 +239,22 @@ export async function onRequestPost(context) {
   }
 
   try {
-    const systemPrompt = `${PERSONA_SYSTEM_PROMPTS[personaId]} ${styleConfig.instruction}`;
-    const upstream = await fetch(NOTRACK_ENDPOINT, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: NOTRACK_MODEL,
-        messages: [{ role: "system", content: systemPrompt }, ...messages],
-        temperature: styleConfig.temperature,
-        max_tokens: styleConfig.maxTokens,
-      }),
+    const result = await callUpstreamChat(provider, personaId, styleKey, messages);
+    if (!result.ok) {
+      return new Response(JSON.stringify({ error: true, message: result.message }), {
+        status: result.status,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({ reply: result.reply, model: result.model }), {
+      status: 200,
+      headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
     });
-
-    if (!upstream.ok) {
-      return new Response(
-        JSON.stringify({ error: true, message: `Upstream error HTTP ${upstream.status}` }),
-        { status: 502, headers: { "Content-Type": "application/json" } }
-      );
-    }
-
-    const data = await upstream.json();
-    const reply = data?.choices?.[0]?.message?.content?.trim();
-    if (!reply) {
-      return new Response(
-        JSON.stringify({ error: true, message: "Empty response from model." }),
-        { status: 502, headers: { "Content-Type": "application/json" } }
-      );
-    }
-
-    return new Response(
-      JSON.stringify({ reply, model: data.model || NOTRACK_MODEL }),
-      { status: 200, headers: { "Content-Type": "application/json" } }
-    );
   } catch {
-    return new Response(
-      JSON.stringify({ error: true, message: "Unable to reach Notrack API." }),
-      { status: 502, headers: { "Content-Type": "application/json" } }
-    );
+    return new Response(JSON.stringify({ error: true, message: "Unable to reach roleplay API." }), {
+      status: 502,
+      headers: { "Content-Type": "application/json" },
+    });
   }
 }
 
@@ -155,28 +263,29 @@ export async function onRequestPost(context) {
  */
 export default async function handler(req, res) {
   if (req.method !== "POST") {
+    res.setHeader("Allow", "POST");
     return res.status(405).json({ error: true, message: "Method not allowed." });
   }
 
-  const apiKey = process.env.NOTRACK_API_KEY?.trim();
-  if (!apiKey) {
+  const provider = resolveChatProvider(process.env);
+  if (!provider) {
     return res.status(503).json({
       error: true,
       code: "MISSING_API_KEY",
-      message: "NOTRACK_API_KEY is not configured in Vercel environment variables.",
+      message: "OPENROUTER_API_KEY or CHAT_API_KEY is not configured in Vercel environment variables.",
     });
   }
 
   const personaId =
-    typeof req.body?.personaId === "string" && PERSONA_SYSTEM_PROMPTS[req.body.personaId]
+    typeof req.body?.personaId === "string" &&
+    Object.prototype.hasOwnProperty.call(PERSONA_SYSTEM_PROMPTS, req.body.personaId)
       ? req.body.personaId
       : "hana";
   const styleKey =
     typeof req.body?.interactionStyle === "string" &&
-    INTERACTION_STYLE_CONFIG[req.body.interactionStyle]
+    Object.prototype.hasOwnProperty.call(INTERACTION_STYLE_CONFIG, req.body.interactionStyle)
       ? req.body.interactionStyle
       : "normal";
-  const styleConfig = INTERACTION_STYLE_CONFIG[styleKey];
 
   const messages = sanitizeMessages(req.body?.messages);
   if (!messages) {
@@ -184,33 +293,13 @@ export default async function handler(req, res) {
   }
 
   try {
-    const systemPrompt = `${PERSONA_SYSTEM_PROMPTS[personaId]} ${styleConfig.instruction}`;
-    const upstream = await fetch(NOTRACK_ENDPOINT, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: NOTRACK_MODEL,
-        messages: [{ role: "system", content: systemPrompt }, ...messages],
-        temperature: styleConfig.temperature,
-        max_tokens: styleConfig.maxTokens,
-      }),
-    });
-
-    if (!upstream.ok) {
-      return res.status(502).json({ error: true, message: `Upstream error HTTP ${upstream.status}` });
+    const result = await callUpstreamChat(provider, personaId, styleKey, messages);
+    if (!result.ok) {
+      return res.status(result.status).json({ error: true, message: result.message });
     }
-
-    const data = await upstream.json();
-    const reply = data?.choices?.[0]?.message?.content?.trim();
-    if (!reply) {
-      return res.status(502).json({ error: true, message: "Empty response from model." });
-    }
-
-    return res.status(200).json({ reply, model: data.model || NOTRACK_MODEL });
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(200).json({ reply: result.reply, model: result.model });
   } catch {
-    return res.status(502).json({ error: true, message: "Unable to reach Notrack API." });
+    return res.status(502).json({ error: true, message: "Unable to reach roleplay API." });
   }
 }
